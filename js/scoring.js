@@ -19,6 +19,7 @@ import { ARCHETYPE_TAGS, labelFor } from './tags.js';
 import { game } from './data.js';
 import { deckSize } from './state.js';
 import { biasOf, TIER_STEP, REMOVAL_STEP, tierShiftLabel } from './bias.js';
+import { personalStat } from './history.js';
 
 /** Component weights (plan §17). Mutable so the UI can expose tuning. */
 export const WEIGHTS = {
@@ -29,6 +30,17 @@ export const WEIGHTS = {
   duplicate: 0.05,
   upgrade: 0.05,
 };
+
+/**
+ * Your own run history, when a save folder has been connected.
+ *
+ * Kept out of `WEIGHTS` because it is conditional: most users have no history,
+ * and a component that silently contributes nothing should not appear in the
+ * ledger at all. Weighted below `base` — your 74 runs are a smaller sample than
+ * the community's 1.27M, and the shrinkage in `history.personalStat` has
+ * already pulled a thin card toward neutral before it arrives here.
+ */
+export const PERSONAL_WEIGHT = 0.22;
 
 /** Bayesian shrinkage prior: observations needed before stats move a score fully. */
 const SHRINK_PRIOR = 1500;
@@ -466,6 +478,8 @@ export function scoreCandidate(cardId, upgraded, ctx) {
   const upg = upgradeValue(card, upgraded, ctx.cardMetrics);
   const party = partyAdjustment(card, ctx.state);
   const pref = preferenceAdjustment(card, base);
+  // Null whenever there is no history, or too little of it for this card.
+  const personal = ctx.history ? personalStat(ctx.history, cardId) : null;
 
   const components = {
     base: base.value,
@@ -489,6 +503,22 @@ export function scoreCandidate(cardId, upgraded, ctx) {
     contributions.push({ key: 'party', label: 'Party synergy', delta: party.value, component: null, weight: null });
     total += party.value;
   }
+  // Measured, but measured on *you*: a fourth provenance beside community
+  // statistics, mechanical inference and your manual weighting.
+  if (personal) {
+    const delta = PERSONAL_WEIGHT * (personal.value - 50);
+    if (Math.abs(delta) >= 0.05) {
+      contributions.push({
+        key: 'personal',
+        label: CONTRIB_LABELS.personal,
+        delta,
+        component: personal.value,
+        weight: PERSONAL_WEIGHT,
+        personal,
+      });
+      total += delta;
+    }
+  }
   // Applied last and unweighted: one click of the ranker is one whole tier, and
   // diluting it through a weight would quietly break that promise.
   if (pref.delta) {
@@ -502,7 +532,7 @@ export function scoreCandidate(cardId, upgraded, ctx) {
     total: clamp(total),
     components,
     contributions,
-    detail: { base, synergy, relics, context, dup, upg, party, pref },
+    detail: { base, synergy, relics, context, dup, upg, party, pref, personal },
     confidence: confidenceOf(base, ctx, party),
   };
 }
@@ -515,6 +545,7 @@ const CONTRIB_LABELS = {
   duplicate: 'Duplicate impact',
   upgrade: 'Upgrade value',
   preference: 'Your weighting',
+  personal: 'Your run history',
 };
 
 /**

@@ -13,6 +13,11 @@ import { clearAllLocalData } from './storage.js';
 import * as UI from './ui.js';
 import * as Bias from './bias.js';
 import { initTooltips, setMetricsSource, hide as hideTooltip } from './tooltip.js';
+import * as Watcher from './watcher.js';
+import * as Bridge from './bridge.js';
+import { parseLiveSave, liveFingerprint } from './savefile.js';
+import { copyText, savePathInfo, isBlockedFolderError } from './savepath.js';
+import { importRunSave, loadHistory, clearHistory, knownRunIds } from './history.js';
 
 /* ------------------------------------------------------------------- boot */
 
@@ -34,6 +39,22 @@ async function boot() {
 
   setMetricsSource(() => UI.view.cardMetrics);
   initTooltips();
+
+  // History first: it feeds the scoring engine, so a ranking computed on the
+  // first render should already include it.
+  UI.view.history = await loadHistory();
+  if (!UI.view.history.runs) UI.view.history = null;
+
+  // The bridge is the path that works; try it before the folder picker.
+  await connectBridge();
+
+  UI.view.watch = Watcher.watchStatus();
+  if (!UI.view.bridge?.connected && Watcher.isSupported() && await Watcher.reconnectSilently()) {
+    await beginWatching();
+  } else if (Watcher.isSupported() && await Watcher.hasStoredHandle()) {
+    // The handle survives but permission does not; the panel offers a re-grant.
+    UI.view.watch = { ...Watcher.watchStatus(), status: 'denied' };
+  }
 
   await syncMetrics();
   UI.renderAll();
@@ -133,6 +154,141 @@ function importRun() {
   input.click();
 }
 
+
+/**
+ * Manual `.run` import, for browsers without the File System Access API and for
+ * anyone who would rather not grant a folder. Accepts the whole history folder
+ * in one go.
+ */
+function importHistoryFiles() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.multiple = true;
+  input.accept = '.run,.save,application/json';
+  input.onchange = async () => {
+    const files = [...(input.files || [])];
+    if (!files.length) return;
+    let added = 0; let dup = 0; let bad = 0;
+    for (const file of files) {
+      try {
+        const result = await importRunSave(JSON.parse(await file.text()));
+        if (result === 'added') added += 1;
+        else if (result === 'duplicate') dup += 1;
+        else bad += 1;
+      } catch {
+        bad += 1;
+      }
+    }
+    UI.view.history = await loadHistory();
+    UI.view.ranked = null;
+    UI.renderAll();
+    const parts = [`${added} imported`];
+    if (dup) parts.push(`${dup} already known`);
+    if (bad) parts.push(`${bad} unreadable`);
+    UI.toast(parts.join(' · '));
+  };
+  input.click();
+}
+
+/* ------------------------------------------------------- save-file syncing */
+
+/**
+ * Transparent sync.
+ *
+ * The game rewrites its save after every room, so mirroring it on a timer means
+ * the deck, relics, HP, gold, act and floor are simply always right. Nothing is
+ * confirmed and nothing is announced beyond a quiet indicator — being asked to
+ * approve each of forty rooms would be worse than typing the deck once.
+ *
+ * What sync deliberately does NOT do is guess at a card reward. The save
+ * records a choice only after it is made, so the offer on screen is never in
+ * the file; the reward controls stay manual and stay useful.
+ */
+let lastLiveFingerprint = '';
+
+async function onLiveSave(raw) {
+  let live;
+  try {
+    live = parseLiveSave(raw);
+  } catch {
+    return;
+  }
+
+  const fp = liveFingerprint(live);
+  if (fp === lastLiveFingerprint) return;
+  const first = !lastLiveFingerprint;
+  lastLiveFingerprint = fp;
+
+  const res = S.syncFromLiveSave(live);
+  if (!res.changed) return;
+
+  // A ranking computed against the previous deck is no longer about this deck.
+  if (res.fields.some((f) => f.includes('deck') || f.includes('relics'))) UI.view.ranked = null;
+
+  UI.renderAll();
+
+  // Announce only the two transitions worth interrupting for: picking up a run,
+  // and moving to a new one. Per-room changes stay silent by design.
+  if (first || res.adopted) {
+    const who = game.characters.get(S.primary()?.character)?.name?.replace(/^The /, '') ?? 'run';
+    UI.toast(`Synced your ${who} run — act ${live.act}, floor ${live.floor}, ${S.deckSize(S.primary())} cards.`);
+  }
+}
+
+/** A finished run appeared in `history/`. Import it and refresh the statistic. */
+async function onRunFile(raw, name) {
+  const result = await importRunSave(raw);
+  if (result !== 'added') return;
+  UI.view.history = await loadHistory();
+  UI.view.ranked = null;
+  UI.renderAll();
+  UI.toast(`Imported a finished run (${name}). Your history now shapes the ranking.`);
+}
+
+function watchHandlers() {
+  return {
+    onLive: onLiveSave,
+    onRun: onRunFile,
+    onError: () => {
+      UI.view.watch = Watcher.watchStatus();
+      UI.renderAll();
+      UI.toast('Lost access to the save folder. Reconnect to resume syncing.');
+    },
+  };
+}
+
+/**
+ * Connects to the local save bridge if one is running.
+ *
+ * This is the path that actually works on macOS and Windows: the browser will
+ * not open the game's save folder at all, because Chromium blocks `~/Library`
+ * and `%APPDATA%` and everything beneath them.
+ */
+async function connectBridge({ announce = false } = {}) {
+  const base = await Bridge.discover();
+  UI.view.bridge = Bridge.bridgeStatus();
+  if (!base) { if (announce) UI.renderAll(); return false; }
+
+  Bridge.primeSeenRuns([...await knownRunIds()].map((id) => `${id}.run`));
+  Bridge.start({
+    onLive: onLiveSave,
+    onRun: onRunFile,
+    onStatusChange: (s) => { UI.view.bridge = s; UI.renderAll(); },
+  });
+  UI.renderAll();
+  if (announce) UI.toast('Connected to the save bridge. Your run will fill itself in.');
+  return true;
+}
+
+/** Starts watching and reflects the new status in the UI. */
+async function beginWatching() {
+  // Runs already imported must not be re-announced on every reload.
+  Watcher.primeSeenRunFiles([...await knownRunIds()].map((id) => `${id}.run`));
+  Watcher.start(watchHandlers());
+  UI.view.watch = Watcher.watchStatus();
+  UI.renderAll();
+}
+
 /* ------------------------------------------------------- personal weighting */
 
 /**
@@ -191,11 +347,11 @@ const ACTIONS = {
     // Ascender's Bane appears at A5+; only reseed if nothing has been edited.
     if (wasUntouched && p.character) { S.seedPlayer(p, p.character, asc); S.emit(); }
   },
-  'set-act': (el) => S.patchGame({ act: Number(el.value) }),
-  'set-floor': (el) => S.patchGame({ floor: Math.max(0, Number(el.value) || 0) }),
-  'set-hp': (el) => S.patchPlayer(S.state.primaryPlayerId, { hp: el.value === '' ? null : Number(el.value) }),
-  'set-maxhp': (el) => S.patchPlayer(S.state.primaryPlayerId, { maxHp: el.value === '' ? null : Number(el.value) }),
-  'set-gold': (el) => S.patchPlayer(S.state.primaryPlayerId, { gold: el.value === '' ? null : Number(el.value) }),
+  'set-act': (el) => { S.markManualEdit('act'); S.patchGame({ act: Number(el.value) }); },
+  'set-floor': (el) => { S.markManualEdit('floor'); S.patchGame({ floor: Math.max(0, Number(el.value) || 0) }); },
+  'set-hp': (el) => { S.markManualEdit('hp'); S.patchPlayer(S.state.primaryPlayerId, { hp: el.value === '' ? null : Number(el.value) }); },
+  'set-maxhp': (el) => { S.markManualEdit('maxHp'); S.patchPlayer(S.state.primaryPlayerId, { maxHp: el.value === '' ? null : Number(el.value) }); },
+  'set-gold': (el) => { S.markManualEdit('gold'); S.patchPlayer(S.state.primaryPlayerId, { gold: el.value === '' ? null : Number(el.value) }); },
   'set-bracket': (el) => { S.state.preferences.bracket = el.value || null; UI.view.ranked = null; S.emit(); },
   'next-floor': () => S.nextFloor(),
 
@@ -236,6 +392,80 @@ const ACTIONS = {
   },
   'export-run': exportRun,
   'import-run': importRun,
+
+  /* --- save-file tracking ----------------------------------------------- */
+  'watch-connect': async () => {
+    try {
+      const dir = await Watcher.connect();
+      UI.view.watch = Watcher.watchStatus();
+      if (!dir) { UI.renderAll(); return; }
+      await beginWatching();
+      UI.toast('Watching your save folder. Your run will fill itself in.');
+    } catch (err) {
+      // An abort is the user closing the picker, which is not an error.
+      if (err?.name === 'AbortError') return;
+      if (isBlockedFolderError(err)) {
+        // Chrome refuses its blocklisted folders outright. The block covers
+        // those folders themselves, not their contents, so the way through is
+        // to pick something deeper.
+        const { path } = savePathInfo();
+        UI.view.watch = {
+          ...Watcher.watchStatus(),
+          status: 'blocked',
+          error: `Your browser will not open that folder because the system keeps its own files there. Pick a folder further in instead — ${path} works.`,
+        };
+        UI.renderAll();
+        UI.toast('That folder is blocked by the browser. Try the deeper path shown in the panel.');
+        return;
+      }
+      UI.toast(`Could not read that folder: ${err.message}`);
+    }
+  },
+  'watch-regrant': async () => {
+    const ok = await Watcher.regrant();
+    UI.view.watch = Watcher.watchStatus();
+    if (ok) await beginWatching(); else UI.renderAll();
+  },
+  'watch-disconnect': () => {
+    Watcher.disconnect();
+    lastLiveFingerprint = '';
+    UI.view.watch = Watcher.watchStatus();
+    UI.renderAll();
+    UI.toast('Stopped watching. Your run stays as it is.');
+  },
+  'copy-savepath': async (el) => {
+    const path = el.dataset.path || '';
+    const ok = await copyText(path);
+    const { shortcut } = savePathInfo();
+    UI.toast(ok
+      ? `Path copied. In the folder picker press ${shortcut} and paste it.`
+      : `Copy it by hand: ${path}`);
+  },
+  'bridge-connect': async () => {
+    UI.toast('Looking for the save bridge…');
+    const ok = await connectBridge({ announce: true });
+    if (!ok) UI.toast('No bridge found. Start it with: node tools/sts2-bridge.mjs');
+  },
+  'bridge-disconnect': () => {
+    Bridge.disconnect();
+    lastLiveFingerprint = '';
+    UI.view.bridge = Bridge.bridgeStatus();
+    UI.renderAll();
+    UI.toast('Disconnected from the bridge. Your run stays as it is.');
+  },
+  'copy-bridge-cmd': async (el) => {
+    const ok = await copyText(el.dataset.cmd || '');
+    UI.toast(ok ? 'Command copied — paste it into a terminal.' : el.dataset.cmd);
+  },
+  'import-history': importHistoryFiles,
+  'clear-history': async () => {
+    if (!confirm('Forget every imported run? Your live run and card weightings are untouched.')) return;
+    await clearHistory();
+    UI.view.history = null;
+    UI.view.ranked = null;
+    UI.renderAll();
+    UI.toast('Run history cleared.');
+  },
   'clear-data': async () => {
     if (!confirm('Delete the saved run, preferences and cached statistics from this browser?')) return;
     await clearAllLocalData();

@@ -36,6 +36,11 @@
   --iris-deep:  #6d4bd0;
   --iris-wash:  rgba(167, 139, 250, 0.14);
 
+  /* Measured, but measured on you: your own imported run history. */
+  --tide:       #58b6e8;
+  --tide-deep:  #2a6f9c;
+  --tide-wash:  rgba(88, 182, 232, 0.14);
+
   --blood:      #e05068;
   --gold:       #e5b55f;
 
@@ -487,6 +492,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .bar-seg[data-kind="evidence"] { background: linear-gradient(180deg, var(--jade), var(--jade-deep)); }
 .bar-seg[data-kind="fit"]      { background: linear-gradient(180deg, var(--ember), var(--ember-deep)); }
 .bar-seg[data-kind="preference"] { background: linear-gradient(180deg, var(--iris), var(--iris-deep)); }
+.bar-seg[data-kind="personal"] { background: linear-gradient(180deg, var(--tide), var(--tide-deep)); }
 .bar-seg[data-kind="negative"] { background: repeating-linear-gradient(45deg, #4a2530, #4a2530 3px, #3a1d26 3px, #3a1d26 6px); }
 .bar-tick { position: absolute; top: -2px; bottom: -2px; width: 1px; background: var(--smoke-dim); opacity: 0.7; }
 
@@ -495,6 +501,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .legend i[data-kind="evidence"] { background: var(--jade); }
 .legend i[data-kind="fit"] { background: var(--ember); }
 .legend i[data-kind="preference"] { background: var(--iris); }
+.legend i[data-kind="personal"] { background: var(--tide); }
 
 .result-foot {
   display: flex;
@@ -554,6 +561,7 @@ details.why[open] > summary { color: var(--bone); }
 .ledger-row[data-kind="evidence"] i { background: var(--jade); }
 .ledger-row[data-kind="fit"] i { background: var(--ember); }
 .ledger-row[data-kind="preference"] i { background: var(--iris); }
+.ledger-row[data-kind="personal"] i { background: var(--tide); }
 .ledger-row[data-kind="negative"] i { background: var(--blood); }
 .ledger-label { color: var(--bone); }
 .ledger-note { display: block; color: var(--smoke-dim); font-size: 11.5px; line-height: 1.35; }
@@ -896,4 +904,88 @@ details.why[open] > summary { color: var(--bone); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}
+
+/* --------------------------------------------------- save-file live sync */
+
+/* A quiet pulse: the run is mirroring from disk with no action needed. */
+.badge--live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--tide);
+  background: var(--tide-wash);
+  border: 1px solid rgba(88, 182, 232, 0.35);
+  vertical-align: middle;
+}
+.badge--live::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--tide);
+  animation: live-pulse 2.4s ease-in-out infinite;
+}
+@keyframes live-pulse {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.25; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .badge--live::before { animation: none; }
+}
+
+/* Topbar sync indicator, next to the run line. */
+.syncline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--tide);
+}
+
+/* ------------------------------------------------- save-folder path hint */
+
+/*
+ * The browser will not let a page aim the directory picker at a path, so the
+ * path itself is the affordance: readable, selectable, one click to copy.
+ */
+.pathhint {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--stone-line);
+  border-left: 2px solid var(--tide);
+  border-radius: 6px;
+  background: rgba(88, 182, 232, 0.05);
+}
+.pathhint-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--smoke);
+  margin-bottom: 5px;
+}
+.pathhint-head .btn { flex: none; }
+.pathhint-path {
+  display: block;
+  font-family: 'IBM Plex Mono', ui-monospace, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--tide);
+  /* Long paths wrap rather than forcing the panel to scroll sideways. */
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.pathhint-tip {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--smoke);
 }

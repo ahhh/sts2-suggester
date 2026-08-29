@@ -11,7 +11,11 @@ const LS_RUN = 'sts2advisor.run.v1';
 const LS_PREFS = 'sts2advisor.prefs.v1';
 const DB_NAME = 'sts2advisor';
 const DB_STORE = 'apicache';
-const DB_VERSION = 1;
+/** Imported `.run` files, keyed by the run's start time. */
+const DB_HISTORY = 'runhistory';
+/** Directory handles for save-file watching (not structured-cloneable elsewhere). */
+const DB_HANDLES = 'handles';
+const DB_VERSION = 2;
 
 /* ---------------------------------------------------------------- run state */
 
@@ -63,6 +67,8 @@ function openDb() {
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(DB_STORE)) db.createObjectStore(DB_STORE, { keyPath: 'key' });
+      if (!db.objectStoreNames.contains(DB_HISTORY)) db.createObjectStore(DB_HISTORY, { keyPath: 'runId' });
+      if (!db.objectStoreNames.contains(DB_HANDLES)) db.createObjectStore(DB_HANDLES, { keyPath: 'key' });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -70,10 +76,10 @@ function openDb() {
   return dbPromise;
 }
 
-function tx(mode, fn) {
+function tx(mode, fn, store = DB_STORE) {
   return openDb().then((db) => new Promise((resolve, reject) => {
-    const t = db.transaction(DB_STORE, mode);
-    const req = fn(t.objectStore(DB_STORE));
+    const t = db.transaction(store, mode);
+    const req = fn(t.objectStore(store));
     t.onerror = () => reject(t.error);
     if (req) req.onsuccess = () => resolve(req.result);
     else t.oncomplete = () => resolve();
@@ -100,9 +106,62 @@ export async function cacheClear() {
   try { await tx('readwrite', (s) => s.clear()); } catch { /* ignore */ }
 }
 
+/* ------------------------------------------------------------- run history */
+
+/** Imported `.run` files. Keyed by run start time, so imports are idempotent. */
+export async function historyPut(runId, run) {
+  await tx('readwrite', (s) => s.put({ ...run, runId }), DB_HISTORY);
+}
+
+export async function historyAll() {
+  try {
+    return (await tx('readonly', (s) => s.getAll(), DB_HISTORY)) || [];
+  } catch {
+    return [];
+  }
+}
+
+export async function historyKeys() {
+  try {
+    return (await tx('readonly', (s) => s.getAllKeys(), DB_HISTORY)) || [];
+  } catch {
+    return [];
+  }
+}
+
+export async function historyClear() {
+  try { await tx('readwrite', (s) => s.clear(), DB_HISTORY); } catch { /* ignore */ }
+}
+
+/* --------------------------------------------------- save-folder handles */
+
+/**
+ * A `FileSystemDirectoryHandle` survives a reload in IndexedDB (it cannot go in
+ * localStorage — it is not JSON). Permission does not survive, so the handle is
+ * a way to re-request access with one click rather than a way to bypass it.
+ */
+export async function handlePut(key, handle) {
+  try { await tx('readwrite', (s) => s.put({ key, handle }), DB_HANDLES); } catch { /* ignore */ }
+}
+
+export async function handleGet(key) {
+  try {
+    const rec = await tx('readonly', (s) => s.get(key), DB_HANDLES);
+    return rec?.handle || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function handleClear() {
+  try { await tx('readwrite', (s) => s.clear(), DB_HANDLES); } catch { /* ignore */ }
+}
+
 /** Wipes every trace of the app from this browser (plan §50). */
 export async function clearAllLocalData() {
   clearRun();
   try { localStorage.removeItem(LS_PREFS); } catch { /* ignore */ }
   await cacheClear();
+  await historyClear();
+  await handleClear();
 }
