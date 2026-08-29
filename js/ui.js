@@ -7,6 +7,7 @@
  */
 
 import * as S from './state.js';
+import { savePathInfo } from './savepath.js';
 import * as Score from './scoring.js';
 import { game, dataStatus, BRACKETS, defaultBracket } from './data.js';
 import { cardPool, relicPool, imageUrl, search, colorOf, colorLabel, offColorCount } from './album.js';
@@ -22,8 +23,14 @@ const $ = (sel) => document.querySelector(sel);
  * Which half of the duotone a contribution belongs to. `preference` is neither
  * measured nor inferred, so it gets its own colour rather than borrowing one.
  */
-const KIND = { base: 'evidence', upgrade: 'evidence', deckSynergy: 'fit', relicSynergy: 'fit', duplicate: 'fit', context: 'fit', party: 'fit', preference: 'preference' };
-const kindOf = (c) => (c.key === 'preference' ? 'preference' : c.delta < 0 ? 'negative' : KIND[c.key] || 'fit');
+const KIND = { base: 'evidence', upgrade: 'evidence', deckSynergy: 'fit', relicSynergy: 'fit', duplicate: 'fit', context: 'fit', party: 'fit', preference: 'preference', personal: 'personal' };
+/**
+ * Provenance keeps its colour even when the contribution is negative: "you
+ * never take this card" is still your own history talking, and recolouring it
+ * as a generic penalty would lose that.
+ */
+const OWN_COLOUR = new Set(['preference', 'personal']);
+const kindOf = (c) => (OWN_COLOUR.has(c.key) ? KIND[c.key] : c.delta < 0 ? 'negative' : KIND[c.key] || 'fit');
 
 /** The Codex tier for a card in the bracket currently loaded, if it has one. */
 function tierOf(cardId, upgraded = false) {
@@ -52,6 +59,12 @@ export const view = {
   ranked: null,       // last computed {results, skip}
   removals: null,
   loadingMetrics: false,
+  /** Aggregated personal run history, or null when none is imported. */
+  history: null,
+  /** Save-folder watch state, mirrored from watcher.watchStatus(). */
+  watch: { status: 'idle', connected: false, error: null },
+  /** Local save-bridge state, mirrored from bridge.bridgeStatus(). */
+  bridge: { status: 'idle', connected: false, base: null, savesDir: null },
 };
 
 function ctx() {
@@ -62,6 +75,7 @@ function ctx() {
     profile: Score.buildProfile(player),
     cardMetrics: view.cardMetrics,
     relicMetrics: view.relicMetrics,
+    history: view.history,
   };
 }
 
@@ -260,6 +274,8 @@ function renderRunPanel() {
       </p>
     </div>
 
+    ${saveSyncBlock()}
+
     <div class="block">
       <h3>Starting state</h3>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -279,6 +295,98 @@ function renderRunPanel() {
         Card weightings are yours, not the run's — they survive a new run and are not written into an export.
       </p>
     </div>`;
+}
+
+/**
+ * Save-folder connection and what it is currently doing.
+ *
+ * The three states worth distinguishing are: this browser cannot do it at all,
+ * it can but has not been asked, and it is connected and mirroring. A folder
+ * granted in an earlier session shows a re-grant button rather than a picker,
+ * because the browser drops permission but keeps the handle.
+ */
+function saveSyncBlock() {
+  const b = view.bridge || { connected: false };
+  const h = view.history;
+  const synced = S.state.liveSyncedAt;
+
+  // Connected and mirroring — the state everything else exists to reach.
+  if (b.connected) {
+    return `<div class="block">
+      <h3>Automatic tracking <span class="badge badge--live">live</span></h3>
+      <p class="muted" style="font-size:11.5px;margin:0 0 6px">
+        ${synced
+          ? `Mirroring your run from disk — last change ${timeAgo(synced)}.`
+          : 'Connected to the save bridge. Waiting for the game to write a save.'}
+      </p>
+      ${b.savesDir ? `<code class="pathhint-path" style="display:block;margin-bottom:8px">${esc(b.savesDir)}</code>` : ''}
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn btn--sm btn--ghost" data-act="bridge-disconnect">Stop</button>
+      </div>
+      ${h ? historyLine(h) : ''}
+    </div>`;
+  }
+
+  return `<div class="block">
+    <h3>Automatic tracking</h3>
+    <p class="muted" style="font-size:11.5px;margin:0 0 8px">
+      Your browser cannot open the game's save folder — Chrome blocks
+      ${esc(blockedLabel())} and everything inside it, which is exactly where the
+      saves live. A small local helper reads them instead, and then your deck,
+      relics, HP and floor fill themselves in.
+    </p>
+    ${bridgeInstructions()}
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+      <button class="btn btn--sm btn--primary" data-act="bridge-connect">I started it — connect</button>
+      <button class="btn btn--sm btn--ghost" data-act="import-history">Import .run files instead</button>
+    </div>
+    ${h ? historyLine(h) : ''}
+  </div>`;
+}
+
+/** The folder the browser refuses, named the way the user's OS names it. */
+function blockedLabel() {
+  const os = savePathInfo().os;
+  if (os === 'windows') return 'AppData';
+  if (os === 'mac') return '~/Library';
+  return 'the app data folder';
+}
+
+/**
+ * How to start the bridge. One command, copyable, with the repo path spelled
+ * out so it works from anywhere.
+ */
+function bridgeInstructions() {
+  const cmd = 'node tools/sts2-bridge.mjs';
+  return `
+    <div class="pathhint">
+      <div class="pathhint-head">
+        <span>Run this once, in the project folder</span>
+        <button class="btn btn--sm btn--ghost" data-act="copy-bridge-cmd" data-cmd="${esc(cmd)}">Copy</button>
+      </div>
+      <code class="pathhint-path">${esc(cmd)}</code>
+      <p class="pathhint-tip">It finds your saves by itself, reads them only, and serves them on
+        127.0.0.1 so nothing leaves this machine. Leave it running while you play.</p>
+    </div>`;
+}
+
+
+function historyLine(h) {
+  return `<p class="muted" style="font-size:11.5px;margin:8px 0 0">
+    <strong class="num">${h.runs}</strong> run${h.runs === 1 ? '' : 's'} imported ·
+    <strong class="num">${h.wins}</strong> won (${h.winRate != null ? h.winRate.toFixed(0) : '—'}%) ·
+    scoring uses your own pick and win rates where the sample is big enough.
+    <button class="btn btn--sm btn--ghost btn--danger" style="margin-top:6px" data-act="clear-history">Clear history</button>
+  </p>`;
+}
+
+function timeAgo(ts) {
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 5) return 'just now';
+  if (s < 60) return `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min ago`;
+  return `${Math.round(m / 60)}h ago`;
 }
 
 function renderParty() {
@@ -511,6 +619,7 @@ function renderRanking() {
       <div class="legend">
         <span><i data-kind="evidence"></i>measured — community runs</span>
         <span><i data-kind="fit"></i>inferred — fit to your deck</span>
+        ${view.history ? '<span><i data-kind="personal"></i>measured — your own runs</span>' : ''}
         ${weighted ? '<span><i data-kind="preference"></i>yours — cards you weighted</span>' : ''}
       </div>
       ${all.map((r, i) => (r.isSkip ? skipCard(r, i, all.length) : resultCard(r, i))).join('')}
@@ -639,6 +748,8 @@ function whyPanel(r) {
       note = d.party.contributions.map((x) => `${x.label}: ${x.detail}`).join(' · ');
     } else if (c.key === 'preference') {
       note = d.pref.note;
+    } else if (c.key === 'personal') {
+      note = (d.personal?.detail || []).map((x) => `${x.label} ${x.value} — ${x.note}`).join(' · ');
     }
     return `
       <div class="ledger-row" data-kind="${kindOf(c)}">

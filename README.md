@@ -4,8 +4,10 @@ A live build advisor for **Slay the Spire 2**. Enter the run you are actually
 playing, then get ranked card picks, a real skip score, and removal advice
 scored against *your* deck rather than a generic tier list.
 
-Single page, vanilla JavaScript, no build step, no backend. Deploys to GitHub
-Pages as-is.
+Single page, vanilla JavaScript, no build step. Deploys to GitHub Pages as-is.
+Live save-file sync is opt-in and needs a small local helper, because browsers
+refuse to open the folder the game saves into; everything else runs in the page
+alone.
 
 > Unofficial community tool. Not affiliated with or endorsed by Mega Crit.
 
@@ -37,22 +39,78 @@ Pages as-is.
 - Co-op aware: party tabs, a primary player being advised, teammate presets,
   multiplayer-only cards gated to co-op runs, and statistics segmented by party
   size.
+- **Reads your save folder and fills the run in by itself.** Connect the folder
+  once and the deck, relics, HP, gold, act and floor mirror what the game wrote
+  after the last room — no typing a 35-card deck, no telling it what you took.
+- **Learns from your own runs.** Finished runs are imported from `history/*.run`,
+  and the cards you actually take and win with become a fourth component of the
+  score, kept separate from the community numbers rather than blended into them.
 - Keeps working when the API is down, and says so rather than pretending.
 
 ## Running it
 
-Any static file server; ES modules will not load over `file://`.
+The advisor itself is a static page — any file server will do, and ES modules
+will not load over `file://`.
 
 ```sh
 python3 -m http.server 8777
 # then open http://localhost:8777/
 ```
 
+That is everything you need to enter a run by hand.
+
+### Optional: automatic save-file tracking
+
+To have your deck, relics, HP and floor fill themselves in while you play, also
+run the save bridge in a second terminal:
+
+```sh
+node tools/sts2-bridge.mjs
+```
+
+```
+  Spire Advisor — save bridge
+  saves    /Users/you/Library/Application Support/SlayTheSpire2/…/saves
+  history  74 completed runs
+  serving  http://127.0.0.1:7788
+
+  Leave this running and open the advisor. Ctrl+C to stop.
+```
+
+Needs **Node 18 or newer**, and no dependencies — it uses only the standard
+library, so there is nothing to `npm install`. On Linux before Node 20 the
+recursive directory watch is unavailable; the bridge notices, says so, and falls
+back to reporting the save file's timestamp, which the page polls just the same.
+It finds the save folder on its own; if it cannot, pass one:
+
+```sh
+node tools/sts2-bridge.mjs "/path/to/profile1/saves"
+```
+
+Leave it running while you play. The advisor looks for it on load and connects
+by itself — there is no button to press, and no folder to pick. Stop it with
+Ctrl+C; the page notices and carries on with whatever you entered by hand.
+
+Port 7788 by default, or set one:
+
+```sh
+STS2_BRIDGE_PORT=7789 node tools/sts2-bridge.mjs
+```
+
+**Why a helper is needed at all:** browsers refuse to open the folder the game
+saves into. See [Automatic tracking](#automatic-tracking) for the details, and
+for the import-by-hand route that needs no helper.
+
 ## Deploying to GitHub Pages
 
 Push to `main` and enable Pages (Settings → Pages → *Deploy from a branch* →
 `main` / `/root`). There is no build step. `.nojekyll` is present so the
 `js/` and `data/` directories are served verbatim.
+
+The deployed page still works with the save bridge: the bridge runs on the
+visitor's own machine and the page reaches it at `127.0.0.1`, so each person
+runs their own. Nobody's save data touches the server, and visitors who never
+run one simply get the manual-entry app.
 
 ## Where the numbers come from
 
@@ -66,6 +124,7 @@ The interface holds one rule throughout, and it carries meaning:
 |---|---|
 | **Jade (cool)** | *Measured.* Community run statistics. |
 | **Ember (warm)** | *Inferred.* Mechanical fit to your build. |
+| **Tide (blue)** | *Yours, measured.* Your own imported run history. |
 | **Iris (cold)** | *Yours.* Tiers you pushed a card by hand. |
 
 Score bars, ledger rows and badges all obey it, so a glance tells you how much
@@ -109,10 +168,28 @@ The extractor checks polarity, because "Gain 2 Strength" and "Enemy loses 9
 Strength" mention the same word and mean opposite things — and `powers_applied`
 stores magnitude without sign, so the text is the only reliable signal.
 
+### Your own history
+
+Connecting a save folder adds a fourth provenance. Every `.run` file records the
+full card reward — every card offered, and which one was taken — so a skip is a
+fact rather than an inference. From ~1,600 decisions the advisor derives, per
+card, how often you take it when offered and how the runs containing it ended.
+
+Both signals are shrunk toward a baseline by sample size, exactly as the
+community statistics are: your take-rate is measured against *your own* average
+take-rate (a reward holds ~3 cards, so 33% is par, and a player who skips a lot
+has a lower bar), and a card is silent below four observations rather than
+speaking quietly. Across a 74-run history this moves about 15 cards by more than
+8 points and leaves the rest near neutral — which is the honest answer, because
+74 runs is a small sample next to 1.27M.
+
+The component appears as its own ledger row in its own colour. It is never
+folded into the community number.
+
 ### Your own judgement
 
-The up/down control on each offered card is a third provenance, kept separate
-from the other two rather than blended into them. One step is worth exactly
+The up/down control on each offered card is a fourth provenance, kept separate
+from the other three rather than blended into them. One step is worth exactly
 `TIER_STEP` points — the width of a Codex tier band — and it is applied
 unweighted and last, so the promise the control makes ("one click, one tier") is
 the promise the number keeps. It appears as its own ledger row, its own colour
@@ -138,23 +215,92 @@ js/ui.js            rendering
 js/tooltip.js       the hover card
 js/format.js        rules-text escaping, keyword colouring, clamping
 js/app.js           bootstrap and event routing
+js/savefile.js      .run / .save parsing — pure, no browser APIs
+js/savepath.js      per-OS save locations, and Chrome's blocklist
+js/bridge.js        client for the local save bridge
+js/history.js       imported runs, and the personal statistic
+js/watcher.js       save-folder watching via File System Access
 js/storage.js       localStorage + IndexedDB
 data/fallback.json  offline snapshot
 tools/build-fallback.mjs   regenerates it: node tools/build-fallback.mjs
+tools/check-savefile.mjs   parses a real save folder and checks id mapping
+tools/sts2-bridge.mjs      local read-only save server: node tools/sts2-bridge.mjs
 ```
 
 `js/data.js` exposes a `StatsProvider` base class; `SpireCodexProvider` is one
 implementation. Nothing above that layer touches a URL, so a different dataset
 can be swapped in without changing the UI or the scoring engine.
 
+## Automatic tracking
+
+The game writes plain, unencrypted JSON to disk and rewrites it after every
+room:
+
+```
+<saves>/current_run_mp.save     the live run
+<saves>/history/<epoch>.run     one file per completed run
+```
+
+**The browser cannot read those files.** Chromium's File System Access blocklist
+marks the whole of `~/Library` (and `%APPDATA%` on Windows) `kBlockAllChildren`,
+so the folder picker refuses them at any depth — "can't open this folder because
+it contains system files". No path, symlink or parent folder gets around it;
+Chrome resolves symlinks and checks the real path.
+
+So a small local helper reads them instead:
+
+```sh
+node tools/sts2-bridge.mjs
+```
+
+It finds the save folder itself (Steam id and profile number are discovered, not
+configured), watches it, and serves it **read-only** on `127.0.0.1:7788`. The
+advisor looks for it on load and connects by itself — deck, relics, HP, gold,
+act and floor then mirror what the game wrote after the last room, and finished
+runs import as they appear.
+
+The bridge never writes to the save folder, never uploads anything, and binds to
+loopback so nothing outside the machine can reach it. Stop it with Ctrl+C.
+
+Sync is silent by design — being asked to approve each of forty rooms would be
+worse than typing the deck once. Two concessions to that: a field you edited by
+hand wins for sixty seconds, so a correction is not stomped a moment later, and
+only picking up a run or switching to a new one is announced.
+
+What it deliberately does **not** do is guess at the reward on screen. The game
+records a card choice only *after* it is made, so the offer is never in the file
+while you are deciding. Entering the three cards you were offered stays manual,
+and stays worth doing.
+
+**Without the bridge**, **Import .run files** takes the same files through a
+normal file input — which has no blocklist — so personal-history scoring works
+in any browser. Only live sync needs the helper.
+
+### When the bridge does not connect
+
+| Symptom | Cause and fix |
+|---|---|
+| Panel still says the browser cannot open the folder | The page found no bridge. Check the terminal is still running, then press **I started it — connect**. |
+| `Could not find your Slay the Spire 2 saves` | The game keeps saves elsewhere (a non-Steam copy, a moved library). Pass the folder: `node tools/sts2-bridge.mjs "/path/to/profile1/saves"` |
+| `Port 7788 is already in use` | A bridge is already running, or something else holds the port. Use another: `STS2_BRIDGE_PORT=7789 node tools/sts2-bridge.mjs` — the page tries 7788, 7789 and 7790. |
+| Connects, but the run never updates | The game writes only when a room is finished. Finish one and it appears within a couple of seconds. |
+| Deck is right but a field you typed keeps reverting | Expected: sync owns those fields. A field you edit by hand is left alone for sixty seconds, then the file wins again. |
+
+Verify the parser against a real save directory with:
+
+```sh
+node tools/check-savefile.mjs
+```
+
 ## Not implemented
 
-- Personal run-history import (`.run` / `.save` parsing), so weighting could be
-  learned from your own results rather than only set by hand.
 - Potion tracking. The field exists in the run state; nothing reads it yet.
 - Shop, event, relic-reward and route advice.
 
 ## Privacy
 
-Your run never leaves the browser. It is saved to `localStorage`, and card data
-is cached in IndexedDB. **Clear local data** in the Run panel erases both.
+Your run never leaves the browser. It is saved to `localStorage`; card data and
+imported run history are held in IndexedDB. Save files are read directly in the
+page and never uploaded, and the folder is opened read-only. **Clear local data**
+in the Run panel erases all of it, including the imported history and the stored
+folder handle.

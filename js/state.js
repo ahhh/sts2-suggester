@@ -40,6 +40,9 @@ export function newRunState(overrides = {}) {
     },
     primaryPlayerId: 'p1',
     players: [newPlayer('p1', 'You')],
+    /** `start_time` of the run currently mirrored from disk, when syncing. */
+    liveRunId: null,
+    liveSyncedAt: null,
     currentChoice: { type: 'card_reward', candidates: [], allowSkip: true },
     preferences: {
       bracket: null,     // null = follow the run (see defaultBracket)
@@ -301,6 +304,135 @@ export function nextFloor() {
 export function nextAct() {
   state.game.act = Math.min(4, state.game.act + 1);
   emit();
+}
+
+/* --------------------------------------------------------- save-file sync */
+
+/**
+ * Fields the user has edited by hand recently, and when. A silent sync that
+ * overwrites a correction a second after it is typed is worse than no sync at
+ * all, so a manual edit wins for a short grace period and the file wins after.
+ */
+const manualEdits = new Map();
+const MANUAL_GRACE_MS = 60_000;
+
+/** Called by the UI's own field handlers, so sync knows to keep its hands off. */
+export function markManualEdit(field) {
+  manualEdits.set(field, Date.now());
+}
+
+function recentlyEdited(field) {
+  const at = manualEdits.get(field);
+  return at != null && Date.now() - at < MANUAL_GRACE_MS;
+}
+
+/**
+ * Mirrors a parsed live save into run state.
+ *
+ * This runs on a timer with no confirmation, so it is deliberately conservative:
+ * it will not switch you to a different run, and it leaves a field alone if you
+ * typed into it in the last minute.
+ *
+ * @param {object} live  result of `savefile.parseLiveSave`
+ * @returns {{changed:boolean, adopted:boolean, fields:string[]}}
+ */
+export function syncFromLiveSave(live) {
+  if (!live || !live.players?.length) return { changed: false, adopted: false, fields: [] };
+
+  const fields = [];
+  const adopted = state.liveRunId !== live.runId;
+  state.liveRunId = live.runId;
+  state.liveSyncedAt = Date.now();
+
+  // Party shape first: a co-op save has to grow the party before players map.
+  if (live.players.length !== state.players.length) {
+    setPartySizeSilent(live.players.length);
+    fields.push('party');
+  }
+  const mode = live.players.length > 1 ? 'multiplayer' : 'singleplayer';
+  if (state.game.mode !== mode && !recentlyEdited('mode')) {
+    state.game.mode = mode;
+    fields.push('mode');
+  }
+
+  if (!recentlyEdited('ascension') && state.game.ascension !== live.ascension) {
+    state.game.ascension = live.ascension;
+    fields.push('ascension');
+  }
+  if (!recentlyEdited('act') && state.game.act !== live.act) {
+    state.game.act = live.act;
+    fields.push('act');
+  }
+  if (!recentlyEdited('floor') && state.game.floor !== live.floor) {
+    state.game.floor = live.floor;
+    fields.push('floor');
+  }
+
+  // The local player becomes the advised player, so the advisor is about you.
+  const selfSlot = state.players[live.selfIndex] || state.players[0];
+  if (selfSlot && state.primaryPlayerId !== selfSlot.id) {
+    state.primaryPlayerId = selfSlot.id;
+    fields.push('primary');
+  }
+
+  live.players.forEach((src, i) => {
+    const target = state.players[i];
+    if (!target) return;
+    const isSelf = i === live.selfIndex;
+
+    if (src.character && target.character !== src.character) {
+      target.character = src.character;
+      fields.push(`p${i}.character`);
+    }
+    if (!isSelf || !recentlyEdited('hp')) {
+      if (target.hp !== src.hp) { target.hp = src.hp; fields.push(`p${i}.hp`); }
+    }
+    if (!isSelf || !recentlyEdited('maxHp')) {
+      if (target.maxHp !== src.maxHp) { target.maxHp = src.maxHp; fields.push(`p${i}.maxHp`); }
+    }
+    if (!isSelf || !recentlyEdited('gold')) {
+      if (target.gold !== src.gold) { target.gold = src.gold; fields.push(`p${i}.gold`); }
+    }
+
+    // Deck and relics come wholesale from the file: reconciling a hand-edited
+    // deck against the game's would produce a deck that matches neither.
+    if (!deckEqual(target.deck, src.deck)) {
+      target.deck = src.deck.map((d) => ({ ...d }));
+      fields.push(`p${i}.deck`);
+    }
+    if (target.relics.join() !== src.relics.join()) {
+      target.relics = [...src.relics];
+      fields.push(`p${i}.relics`);
+    }
+    target.potions = [...(src.potions || [])];
+    // A synced build is a real build, not a starter preset waiting to be edited.
+    target.touched = true;
+    target.entryMode = 'full';
+  });
+
+  if (fields.length) emit();
+  return { changed: fields.length > 0, adopted, fields };
+}
+
+/** Grows or shrinks the party without emitting — sync batches its own render. */
+function setPartySizeSilent(n) {
+  const cur = state.players.length;
+  if (n > cur) {
+    for (let i = cur; i < n; i += 1) state.players.push(newPlayer(`p${i + 1}`, `Player ${i + 1}`));
+  } else if (n < cur) {
+    state.players = state.players.slice(0, n);
+    if (!state.players.some((p) => p.id === state.primaryPlayerId)) {
+      state.primaryPlayerId = state.players[0].id;
+    }
+  }
+}
+
+function deckEqual(a, b) {
+  if (a.length !== b.length) return false;
+  const key = (d) => `${d.cardId}:${d.normal}:${d.upgraded}`;
+  const sa = a.map(key).sort().join('|');
+  const sb = b.map(key).sort().join('|');
+  return sa === sb;
 }
 
 /* ------------------------------------------------------------- persistence */
